@@ -1,7 +1,7 @@
 [Unit]
 Description=Keyport Key Release Service
 After=mariadb.service
-Requires=mariadb.service
+Wants=mariadb.service
 
 [Service]
 Type=simple

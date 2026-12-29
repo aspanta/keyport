@@ -45,6 +45,9 @@ BIN_DIR="${INSTALL_DIR}/bin"
 CONFIG_FILE="${INSTALL_DIR}/keyport.conf"
 
 SERVICE="keyport.service"
+UNIT_FILE="/etc/systemd/system/${SERVICE}"
+UNIT_OLD="${INSTALL_DIR}/.keyport.service.old"
+UNIT_NEW=""
 HEALTH_URL="http://127.0.0.1:8000/health"
 READY_URL="http://127.0.0.1:8000/ready"
 UPDATE_STARTED=0
@@ -60,6 +63,13 @@ info() {
 }
 
 cleanup() {
+    if [[ -n "${UNIT_NEW}" ]]; then
+        rm -f "${UNIT_NEW}"
+        if [[ "${UPDATE_STARTED}" -eq 0 ]]; then
+            # A failed backup copy may have left a partial file.
+            rm -f "${UNIT_OLD}"
+        fi
+    fi
     if [[ -n "${TMPDIR_KEYPORT:-}" && -d "${TMPDIR_KEYPORT}" ]]; then
         rm -rf "${TMPDIR_KEYPORT}"
     fi
@@ -76,7 +86,7 @@ finish() {
     trap - EXIT
     trap '' INT TERM
     if [[ "${UPDATE_STARTED}" -eq 1 && "${UPDATE_COMMITTED}" -eq 0 ]]; then
-        rollback_application || info "WARNING: rollback incomplete; preserve .app.old and .bin.old for recovery"
+        rollback_application || info "WARNING: rollback incomplete; preserve .old backups for recovery"
         status=1
     fi
     cleanup
@@ -95,7 +105,7 @@ if [[ "${EUID}" -ne 0 ]]; then
     die "must be run as root"
 fi
 
-for command in curl tar python3 sha256sum systemctl mariadb flock; do
+for command in curl tar python3 sha256sum systemctl mariadb flock install cmp sed; do
     command -v "${command}" >/dev/null 2>&1 \
         || die "required command not found: ${command}"
 done
@@ -117,7 +127,7 @@ APP_OLD="${INSTALL_DIR}/.app.old"
 BIN_OLD="${INSTALL_DIR}/.bin.old"
 
 # A previous interrupted deployment may still need these recovery copies.
-for backup in "${APP_OLD}" "${BIN_OLD}"; do
+for backup in "${APP_OLD}" "${BIN_OLD}" "${UNIT_OLD}"; do
     [[ ! -e "${backup}" ]] || die "recovery required: backup exists at ${backup}"
 done
 
@@ -129,6 +139,9 @@ done
 
 [[ -r "${CONFIG_FILE}" ]] \
     || die "configuration not readable: ${CONFIG_FILE}"
+
+[[ -f "${UNIT_FILE}" && ! -L "${UNIT_FILE}" ]] \
+    || die "expected a regular service unit at ${UNIT_FILE}"
 
 systemctl cat "${SERVICE}" >/dev/null 2>&1 \
     || die "systemd service not found: ${SERVICE}"
@@ -209,6 +222,18 @@ APP_SOURCE="${SERVER_SOURCE}/app"
 BIN_SOURCE="${SERVER_SOURCE}/bin"
 MIGRATIONS_SOURCE="${SERVER_SOURCE}/sql/migrations"
 UPDATE_SOURCE="${BIN_SOURCE}/keyport-update"
+UNIT_SOURCE="${SERVER_SOURCE}/config/${SERVICE}"
+
+[[ -s "${UNIT_SOURCE}" && ! -L "${UNIT_SOURCE}" ]] \
+    || die "downloaded repository lacks server/config/${SERVICE}"
+
+# The reference unit was unchanged through 1.5.0. Never silently discard
+# extra local sandbox settings. Administrator overrides belong in drop-ins.
+if ! cmp -s "${UNIT_FILE}" "${UNIT_SOURCE}"; then
+    sed 's/^Requires=mariadb.service$/Wants=mariadb.service/' "${UNIT_FILE}" |
+        cmp -s - "${UNIT_SOURCE}" \
+        || die "customized ${UNIT_FILE}: move overrides to a systemd drop-in before updating"
+fi
 
 [[ -d "${APP_SOURCE}" ]] \
     || die "downloaded repository does not contain server/app"
@@ -494,6 +519,15 @@ rollback_application() {
         fi
     done
 
+    if [[ -f "${UNIT_OLD}" ]]; then
+        if ! cp -a "${UNIT_OLD}" "${UNIT_NEW}" ||
+           ! mv -fT "${UNIT_NEW}" "${UNIT_FILE}" ||
+           ! systemctl daemon-reload; then
+            info "WARNING: cannot restore or reload ${UNIT_FILE}; backup retained at ${UNIT_OLD}"
+            failed=1
+        fi
+    fi
+
     if [[ "${failed}" -ne 0 ]]; then
         return 1
     fi
@@ -508,7 +542,7 @@ rollback_application() {
         info "WARNING: previous application failed health check; backups retained"
         return 1
     fi
-    rm -rf "${APP_OLD}" "${BIN_OLD}" || return 1
+    rm -rf "${APP_OLD}" "${BIN_OLD}" "${UNIT_OLD}" || return 1
     info "previous application restored and started"
 }
 
@@ -518,6 +552,10 @@ rollback_application() {
 
 info "deploying application"
 
+# Stage on the unit's filesystem so the final rename is atomic.
+UNIT_NEW="$(mktemp "${UNIT_FILE}.XXXXXX")"
+install -m 0644 "${UNIT_SOURCE}" "${UNIT_NEW}"
+cp -a "${UNIT_FILE}" "${UNIT_OLD}"
 UPDATE_STARTED=1
 systemctl stop "${SERVICE}"
 
@@ -526,6 +564,9 @@ mv "${BIN_DIR}" "${BIN_OLD}"
 
 mv "${APP_NEW}" "${APP_DIR}"
 mv "${BIN_NEW}" "${BIN_DIR}"
+
+mv -fT "${UNIT_NEW}" "${UNIT_FILE}"
+systemctl daemon-reload
 
 #
 # Restart new application.
@@ -565,6 +606,6 @@ ln -sfn "${INSTALL_DIR}/bin/keyport-update" /usr/local/sbin/keyport-update
 # After this point the new deployment is accepted. Cleanup failure must not
 # trigger a rollback after one of the backups has already been removed.
 UPDATE_COMMITTED=1
-rm -rf "${APP_OLD}" "${BIN_OLD}"
+rm -rf "${APP_OLD}" "${BIN_OLD}" "${UNIT_OLD}"
 
 info "update complete"

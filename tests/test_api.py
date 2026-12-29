@@ -185,3 +185,26 @@ def test_health_and_readiness_report_loaded_revision(service, monkeypatch):
     monkeypatch.setattr(api, "BUILD_INFO", info)
     assert client.get("/health").json == {"status": "ok", **info}
     assert client.get("/ready").json == {"status": "ready", **info}
+
+
+def test_database_outage_and_recovery(service, monkeypatch):
+    client, path = service
+    url = "/key/test/secret"
+    assert client.get(url, headers=HEADERS).status_code == 200
+
+    def unavailable():
+        raise ConnectionError("MariaDB stopped")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(api, "get_db", unavailable)
+        assert client.get("/health").status_code == 200
+        assert client.get("/ready").status_code == 503
+        for endpoint in ("/key/test", url):
+            response = client.get(endpoint, headers=HEADERS)
+            assert response.status_code == 503
+            assert response.json == {"error": "service_unavailable"}
+
+    assert client.get("/ready").status_code == 200
+    assert client.get(url, headers=HEADERS).json == {"key": "encrypted-value"}
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT result FROM audit").fetchall() == [("OK",), ("OK",)]

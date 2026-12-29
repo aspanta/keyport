@@ -1,6 +1,7 @@
 #!/opt/keyport/venv/bin/python
 
 import argparse
+from datetime import date, datetime, time, timezone
 import hashlib
 import ipaddress
 import json
@@ -96,6 +97,7 @@ def get_db():
         password=config["DB_PASSWORD"],
         database=config["DB_NAME"],
         charset="ascii",
+        init_command="SET time_zone = '+00:00'",
         cursorclass=pymysql.cursors.DictCursor,
         autocommit=False,
     )
@@ -150,6 +152,48 @@ def require_scope(db, name):
     return scope
 
 
+def format_value(value):
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.isoformat(sep=" ", timespec="seconds")
+    return str(value)
+
+
+def print_table(headers, rows, numeric=()):
+    data = [tuple(format_value(value) for value in row) for row in rows]
+    if not data:
+        print("(none)")
+        return
+
+    widths = [len(header) for header in headers]
+    for row in data:
+        for index, value in enumerate(row):
+            widths[index] = max(widths[index], len(value))
+
+    def print_row(row):
+        cells = (
+            value.rjust(width) if header in numeric else value.ljust(width)
+            for header, value, width in zip(headers, row, widths)
+        )
+        print("  ".join(cells).rstrip())
+
+    print_row(headers)
+    print_row(["-" * width for width in widths])
+    for row in data:
+        print_row(row)
+
+
+def print_credentials(rows):
+    print_table(
+        ("ID", "CREATED"),
+        ((row["id"], row["created_at"]) for row in rows),
+        numeric=("ID",),
+    )
+
+
 def cmd_scope_list(args):
     with get_db() as db:
         with db.cursor() as cursor:
@@ -166,26 +210,13 @@ def cmd_scope_list(args):
             )
             rows = cursor.fetchall()
 
-    if not rows:
-        print("No scopes.")
-        return
-
-    print(
-        f"{'NAME':<24} "
-        f"{'STATE':<10} "
-        f"{'LOCK-ON-SOURCE-MISMATCH':<24} "
-        f"CREATED"
+    print_table(
+        ("NAME", "STATE", "LOCK-ON-SOURCE-MISMATCH", "CREATED"),
+        (
+            (row["name"], row["state"], "on" if row["lock_on_source_mismatch"] else "off", row["created_at"])
+            for row in rows
+        ),
     )
-
-    for row in rows:
-        lock = "on" if row["lock_on_source_mismatch"] else "off"
-
-        print(
-            f"{row['name']:<24} "
-            f"{row['state']:<10} "
-            f"{lock:<24} "
-            f"{row['created_at']}"
-        )
 
 
 def cmd_scope_show(args):
@@ -228,45 +259,28 @@ def cmd_scope_show(args):
             )
             keys = cursor.fetchall()
 
-    print(f"Name:                    {scope['name']}")
-    print(f"State:                   {scope['state']}")
-    print(
-        "Lock on source mismatch: "
-        + ("on" if scope["lock_on_source_mismatch"] else "off")
+    fields = (
+        ("Name:", scope["name"]),
+        ("State:", scope["state"]),
+        ("Lock on source mismatch:", "on" if scope["lock_on_source_mismatch"] else "off"),
+        ("Created:", scope["created_at"]),
+        ("Updated:", scope["updated_at"]),
     )
-    print(f"Created:                 {scope['created_at']}")
-    print(f"Updated:                 {scope['updated_at']}")
+    width = max(len(label) for label, _ in fields)
+    for label, value in fields:
+        print(f"{label:<{width}}  {format_value(value)}")
 
-    print()
-    print("Sources:")
+    print("\nSources:\n")
+    print_table(("SOURCE",), ((row["source"],) for row in sources))
 
-    if sources:
-        for row in sources:
-            print(f"  {row['source']}")
-    else:
-        print("  (none)")
+    print("\nCredentials:\n")
+    print_credentials(credentials)
 
-    print()
-    print("Credentials:")
-
-    if credentials:
-        for row in credentials:
-            print(f"  {row['id']}  {row['created_at']}")
-    else:
-        print("  (none)")
-
-    print()
-    print("Keys:")
-
-    if keys:
-        for row in keys:
-            print(
-                f"  {row['keyname']}  "
-                f"created={row['created_at']}  "
-                f"updated={row['updated_at']}"
-            )
-    else:
-        print("  (none)")
+    print("\nKeys:\n")
+    print_table(
+        ("NAME", "CREATED", "UPDATED"),
+        ((row["keyname"], row["created_at"], row["updated_at"]) for row in keys),
+    )
 
 
 def cmd_scope_add(args):
@@ -404,14 +418,10 @@ def cmd_source_list(args):
             )
             rows = cursor.fetchall()
 
-    if not rows:
-        print("No sources.")
-        return
-
-    print(f"{'SOURCE':<50} CREATED")
-
-    for row in rows:
-        print(f"{row['source']:<50} {row['created_at']}")
+    print_table(
+        ("SOURCE", "CREATED"),
+        ((row["source"], row["created_at"]) for row in rows),
+    )
 
 
 def cmd_source_add(args):
@@ -498,14 +508,7 @@ def cmd_credential_list(args):
             )
             rows = cursor.fetchall()
 
-    if not rows:
-        print("No credentials.")
-        return
-
-    print(f"{'ID':<8} CREATED")
-
-    for row in rows:
-        print(f"{row['id']:<8} {row['created_at']}")
+    print_credentials(rows)
 
 
 def cmd_credential_add(args):
@@ -575,29 +578,71 @@ def cmd_credential_delete(args):
         print(f"Credential absent: {credential_id}")
 
 
+def audit_time(value, end_of_day=False):
+    # Reject arbitrary separators and invalid offset minutes accepted by
+    # datetime.fromisoformat. MariaDB TIMESTAMP values use the UTC session.
+    try:
+        if "T" not in value and " " not in value:
+            day = date.fromisoformat(value)
+            return datetime.combine(day, time.max if end_of_day else time.min)
+
+        if not re.fullmatch(
+            r"[0-9-]+[T ][0-9]{2}:?[0-9]{2}(?::?[0-9]{2}(?:[.,][0-9]+)?)?"
+            r"(?:Z|[+-][0-9]{2}(?::?[0-5][0-9])?)?", value
+        ):
+            raise ValueError
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is not None:
+            stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+        return stamp
+    except (ValueError, OverflowError):
+        raise argparse.ArgumentTypeError("expected an ISO 8601 date or timestamp") from None
+
+
+def pagination_value(value, minimum):
+    if not re.fullmatch(r"[0-9]+", value) or not minimum <= int(value) < 2**64:
+        raise argparse.ArgumentTypeError(f"expected an integer from {minimum} to {2**64 - 1}")
+    return int(value)
+
+
 def cmd_audit(args):
     name = validate_scope_name(args.scope)
+    if args.since and args.until and args.since > args.until:
+        die("--since must not be later than --until", code=2)
+
     with get_db() as db:
         scope = require_scope(db, name)
+        conditions = ["scope_id = %s"]
+        params = [scope["id"]]
+        if args.since is not None:
+            conditions.append("created_at >= %s")
+            params.append(args.since)
+        if args.until is not None:
+            conditions.append("created_at <= %s")
+            params.append(args.until)
+
         with db.cursor() as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT id, created_at, source, method, keyname, result
                 FROM audit
-                WHERE scope_id = %s
+                WHERE {" AND ".join(conditions)}
                 ORDER BY created_at DESC, id DESC
-                LIMIT 1000
+                LIMIT %s OFFSET %s
                 """,
-                (scope["id"],),
+                (*params, args.limit, args.offset),
             )
             rows = cursor.fetchall()
-    print(f"{'ID':<12} {'TIME':<19} {'SOURCE':<45} {'METHOD':<8} {'KEY':<64} RESULT")
-    for row in rows:
-        print(
-            f"{row['id']:<12} {str(row['created_at']):<19} "
-            f"{row['source']:<45} {row['method']:<8} "
-            f"{row['keyname'] or '-':<64} {row['result']}"
-        )
+
+    # Page from the newest match, then display that page oldest first.
+    print_table(
+        ("ID", "TIME", "SOURCE", "METHOD", "KEY", "RESULT"),
+        (
+            (row["id"], row["created_at"], row["source"], row["method"], row["keyname"], row["result"])
+            for row in reversed(rows)
+        ),
+        numeric=("ID",),
+    )
 
 
 def build_parser():
@@ -613,8 +658,22 @@ def build_parser():
 
     top = parser.add_subparsers(dest="command", required=True)
 
-    audit = top.add_parser("audit", help="show the latest 1000 audit records for a scope")
+    audit = top.add_parser(
+        "audit",
+        help="show the latest 100 scope audit records by default, oldest first",
+        description="Filter by ISO 8601 date or timestamp (UTC unless specified), "
+                    "page from the newest match and display oldest first.",
+        allow_abbrev=False,
+    )
     audit.add_argument("scope")
+    audit.add_argument("--since", type=audit_time, metavar="DATE|DATETIME",
+                       help="include records from this instant or the start of this UTC day")
+    audit.add_argument("--until", type=lambda value: audit_time(value, end_of_day=True),
+                       metavar="DATE|DATETIME", help="include records through this instant or UTC day")
+    audit.add_argument("--limit", type=lambda value: pagination_value(value, 1), default=100,
+                       metavar="N", help="maximum records to display (positive, default: 100)")
+    audit.add_argument("--offset", type=lambda value: pagination_value(value, 0), default=0,
+                       metavar="N", help="newest matches to skip (non-negative, default: 0)")
     audit.set_defaults(func=cmd_audit)
 
     scope = top.add_parser("scope")

@@ -26,7 +26,7 @@ Git working copy.
 The reference deployment uses Python 3, Flask, Gunicorn, PyMySQL, MariaDB,
 nginx, systemd, and Fail2ban.
 
-The server updater additionally requires `curl`, `tar`, `sha256sum`, and `flock` (from `util-linux`).
+The server updater additionally requires `curl`, `tar`, `sha256sum`, `cmp`, `install`, and `flock` (from `util-linux`).
 
 ## Service account
 
@@ -100,21 +100,31 @@ A new database created from `schema.sql` also contains the
 
 ## systemd
 
-Install:
+From the checkout containing the deployed application, install and activate
+the reference unit after configuring the service account, database and app.
 
-```text
-server/config/keyport.service
+```bash
+sudo install -m 0644 server/config/keyport.service /etc/systemd/system/keyport.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now keyport.service
 ```
 
-as:
-
-```text
-/etc/systemd/system/keyport.service
-```
+Keep local overrides in `/etc/systemd/system/keyport.service.d/*.conf`.
+The updater checks the base file before deployment. If the base file has
+local edits, save a copy and move those changes to a drop-in with
+`sudo systemctl edit keyport.service`. Restore the reference base file for
+your installed version and verify the effective configuration with
+`systemctl cat keyport.service` before updating. Check that no drop-in
+reintroduces a hard dependency on MariaDB.
 
 The reference unit runs as the dedicated `keyport` user, starts Gunicorn on
 `127.0.0.1:8000`, disables the Gunicorn control socket, applies a restrictive
 systemd sandbox, and allows application writes only under `/var/lib/keyport`.
+
+The unit requests MariaDB at startup with `Wants=` and orders Keyport after
+it with `After=`. A MariaDB stop or restart leaves Keyport running.
+Database-dependent requests fail closed until the database is available
+again. No manual Keyport restart is needed.
 
 ## nginx
 
@@ -182,6 +192,7 @@ The updater manages:
 ```text
 /opt/keyport/app
 /opt/keyport/bin
+/etc/systemd/system/keyport.service
 ```
 
 and database migrations under:
@@ -195,27 +206,28 @@ It does not automatically modify:
 ```text
 /opt/keyport/keyport.conf
 /opt/keyport/venv
-/etc/systemd/system/keyport.service
+/etc/systemd/system/keyport.service.d/
 nginx configuration
 Fail2ban configuration
 TLS certificates or configuration
 ```
 
-Reference configuration files in `server/config/` therefore remain
-administrator-managed.
+The base unit is the only file in `server/config/` managed by the updater.
 
 ## Installing the updater
 
-On an existing Keyport server, the updater can initially be run directly from
-the `main` branch:
+**Upgrading from 1.5.0 or earlier.** The older installed updater replaces
+only the application and binaries. Once 1.6.0 is on `main`, use the following
+bootstrap command for the first upgrade to deploy the unit in the same run.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/aspanta/keyport/main/server/bin/keyport-update | sudo bash
 ```
 
-An already installed older updater runs its own existing logic during its first
-upgrade. To use the new recovery and readiness checks for that upgrade itself,
-run the current updater using the bootstrap command above.
+If you already ran the older updater and it installed 1.6.0, run
+`sudo keyport-update` again using the newly installed updater. Check
+`systemctl show keyport.service -p Wants -p Requires -p After`. MariaDB
+should appear in `Wants` and `After` and be absent from `Requires`.
 
 After a successful update, the updater installs itself as:
 
@@ -246,7 +258,7 @@ The updater:
 5. verifies checksums of previously applied migrations;
 6. applies pending migrations in lexical order;
 7. stages complete replacement `app/` and `bin/` trees;
-8. stops the service and switches the deployed application trees;
+8. backs up the base unit, stops Keyport, switches the application trees, installs the unit and runs `systemctl daemon-reload`;
 9. restarts `keyport.service`;
 10. verifies local `/ready` and checks that its version and SHA match the downloaded build;
 11. keeps the updater as part of the managed `bin/` tree; rollback restores the previous updater together with that tree.
@@ -258,7 +270,8 @@ are removed from the deployed trees.
 ## Application rollback
 
 Before switching application files, the updater preserves the previous
-`app/` and `bin/` trees.
+`app/` and `bin/` trees and the base unit. Rollback restores the unit and reloads
+systemd before starting the previous application.
 
 The updater holds an exclusive lock for the entire update, including migrations.
 After deployment starts, errors and handled `INT`/`TERM` signals trigger an
@@ -266,16 +279,18 @@ attempt to restore the previous application and start it. Each original tree
 is restored only if its backup exists, including failures between renames.
 Readiness failure also triggers this recovery.
 
-If restoration or startup fails, `.app.old` and `.bin.old` are retained under
-`/opt/keyport`. A subsequent update refuses to proceed while either backup
+If restoration or startup fails, available backups (`.app.old`, `.bin.old`
+and `.keyport.service.old`) are retained under
+`/opt/keyport`. A subsequent update refuses to proceed while any backup
 exists. `SIGKILL`, power loss, and filesystem failures may require manual
 recovery; shell traps cannot guarantee recovery in these cases.
 
 For manual recovery, stop the service and ensure no updater is running. Preserve
-the remaining backup directories before changing files. Restore each available
-backup to its corresponding `app` or `bin` directory, keeping an intact copy
-until the restored service and API have been verified. Remove the `.old`
-directories only after successful recovery.
+the remaining backups before changing files. Restore each available tree to
+its corresponding `app` or `bin` directory. Restore `.keyport.service.old`, if
+present, to `/etc/systemd/system/keyport.service` and run
+`sudo systemctl daemon-reload`. Keep the backups until the restored service
+and API have been verified.
 
 The updater holds an exclusive lock on the installation directory as well as
 `.update.lock` (the latter coordinates with older updaters). It removes the
