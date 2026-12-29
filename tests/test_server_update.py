@@ -10,6 +10,8 @@ import tarfile
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+UNIT = (ROOT / 'server/config/keyport.service').read_text()
+LEGACY_UNIT = UNIT.replace('Wants=mariadb.service', 'Requires=mariadb.service')
 SHIM = r'''
 import json, os, pathlib, shutil, signal, subprocess, sys, time
 name = pathlib.Path(sys.argv[0]).name
@@ -51,6 +53,14 @@ elif name == 'mariadb':
     if not any(a.startswith('--execute=') for a in args):
         sys.stdin.read()
 elif name == 'systemctl':
+    if args == ['daemon-reload']:
+        unit = (root / 'systemd/keyport.service').read_text()
+        if mode == 'reload' and 'Wants=mariadb.service' in unit:
+            sys.exit(1)
+        if mode == 'rollback_reload' and 'Requires=mariadb.service' in unit:
+            sys.exit(1)
+    if mode == 'rollback_reload' and args[0] == 'restart':
+        sys.exit(1)
     if args[0] == 'restart' and mode == 'restart':
         sys.exit(1)
     if args[0] == 'start' and mode == 'rollback_start':
@@ -87,6 +97,9 @@ def installation(tmp_path):
     with tarfile.open(tmp_path / 'source.tar.gz', 'w:gz') as archive:
         archive.add(ROOT / 'server', arcname='keyport/server')
         archive.add(ROOT / 'VERSION', arcname='keyport/VERSION')
+    units = tmp_path / 'systemd'
+    units.mkdir()
+    (units / 'keyport.service').write_text(LEGACY_UNIT)
     shims = tmp_path / 'shims'
     shims.mkdir()
     for name in ('curl', 'mariadb', 'systemctl', 'mv', 'cp', 'chown', 'sleep', 'rm'):
@@ -98,6 +111,7 @@ def installation(tmp_path):
     # Only relocate paths and the root precondition; exercise the production
     # updater's control flow, traps, locking, copies, and filesystem renames.
     script = (ROOT / 'server/bin/keyport-update').read_text()
+    script = script.replace('/etc/systemd/system', str(units))
     script = script.replace('/opt/keyport', str(install)).replace('/usr/local/sbin', str(links))
     script = script.replace('if [[ "${EUID}" -ne 0 ]]; then', 'if false; then')
     runner = tmp_path / 'updater'
@@ -112,9 +126,21 @@ def run(installation, mode=''):
 
 
 def assert_original(install):
+    assert (install.parent / 'systemd/keyport.service').read_text() == LEGACY_UNIT
+    assert not (install / '.keyport.service.old').exists()
+    assert not list((install.parent / 'systemd').glob('keyport.service.*'))
     for name in ('app', 'bin'):
         assert (install / name / 'original').read_text() == name
         assert not (install / f'.{name}.old').exists()
+
+
+def test_reference_unit():
+    lines = UNIT.splitlines()
+    assert 'Requires=mariadb.service' not in lines
+    for setting in ('After=mariadb.service', 'Wants=mariadb.service',
+                    'Restart=on-failure', 'RestartSec=5', 'NoNewPrivileges=true',
+                    'ProtectSystem=strict', 'CapabilityBoundingSet='):
+        assert setting in lines
 
 
 def test_success(installation):
@@ -128,24 +154,45 @@ def test_success(installation):
     assert json.loads((install / 'app/build-info.json').read_text()) == {'version': (ROOT / 'VERSION').read_text().strip(), 'commit': 'a' * 40}
     assert (install / 'bin/keyport').is_file()
     assert not (install / '.app.old').exists()
-    assert '/ready' in (root / 'commands').read_text()
+    commands = (root / 'commands').read_text()
+    assert commands.index('systemctl daemon-reload') < commands.index('systemctl restart') < commands.index('/ready')
+    unit = root / 'systemd/keyport.service'
+    assert unit.read_text() == UNIT
+    assert unit.stat().st_mode & 0o777 == 0o644
+    assert not (install / '.keyport.service.old').exists()
+    assert run(installation).returncode == 0  # already current
 
 
-@pytest.mark.parametrize('mode', ['move1', 'move2', 'move3', 'move4', 'restart', 'readiness', 'signal1', 'signal2', 'signal3', 'signal4', 'interrupt3', 'wrong_commit', 'wrong_version'])
+def test_preserve_custom_unit(installation):
+    root, install, _, _ = installation
+    unit = root / 'systemd/keyport.service'
+    custom = LEGACY_UNIT + '\n[Service]\nPrivateNetwork=true\n'
+    unit.write_text(custom)
+    result = run(installation)
+    assert result.returncode != 0 and 'customized' in result.stderr
+    assert unit.read_text() == custom
+    assert 'systemctl stop' not in (root / 'commands').read_text()
+    assert (install / 'app/original').exists()
+
+
+@pytest.mark.parametrize('mode', ['move1', 'move2', 'move3', 'move4', 'move5', 'signal5', 'reload', 'restart', 'readiness', 'signal1', 'signal2', 'signal3', 'signal4', 'interrupt3', 'wrong_commit', 'wrong_version'])
 def test_failure_restores_original(installation, mode):
     result = run(installation, mode)
     assert result.returncode != 0
     assert_original(installation[1])
+    commands = (installation[0] / 'commands').read_text()
+    assert commands.rindex('systemctl daemon-reload') < commands.index('systemctl start')
     assert not (installation[1] / '.update.lock').exists()
 
 
-@pytest.mark.parametrize('mode', ['restore4', 'rollback_start', 'rollback_health'])
+@pytest.mark.parametrize('mode', ['restore4', 'rollback_start', 'rollback_health', 'rollback_reload'])
 def test_failed_recovery_keeps_backups_and_blocks_next_update(installation, mode):
     _, install, _, _ = installation
     result = run(installation, mode)
     assert result.returncode != 0
     assert (install / '.app.old/original').read_text() == 'app'
     assert (install / '.bin.old/original').read_text() == 'bin'
+    assert (install / '.keyport.service.old').read_text() == LEGACY_UNIT
     retry = run(installation)
     assert retry.returncode != 0
     assert 'recovery required' in retry.stderr

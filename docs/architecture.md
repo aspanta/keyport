@@ -172,11 +172,19 @@ Before deployment, the updater validates downloaded code and migration
 history. Pending database migrations are applied before the application trees
 are switched.
 
-After switching the application trees, `keyport.service` is restarted and the
-local health endpoint is checked.
+After switching the application trees, the updater installs the reference
+`keyport.service`, reloads systemd, restarts Keyport and checks the local
+`/ready` endpoint for the expected version and commit.
+
+The unit uses `Wants=mariadb.service` and `After=mariadb.service`. MariaDB
+starts first when both services start together. Stopping or restarting
+MariaDB leaves Keyport running. Each API request opens a fresh connection,
+so the next request can succeed as soon as MariaDB recovers. During a
+database outage, `/health` remains available and `/ready` and database-dependent
+requests return HTTP 503. Key release still requires a committed audit record.
 
 If the new application fails to start or fails its health check, the previous
-`app/` and `bin/` trees are restored. Applied database migrations are not
+`app/` and `bin/` trees and systemd unit are restored. Applied database migrations are not
 automatically reverted, which is why migrations must remain compatible with
 the previous application version.
 
@@ -186,7 +194,7 @@ previous updater.
 
 Infrastructure-specific configuration remains outside automatic updates. In
 particular, the updater does not modify `keyport.conf`, the Python virtual
-environment, systemd, nginx, Fail2ban, or TLS configuration.
+environment, systemd drop-ins, nginx, Fail2ban, or TLS configuration.
 
 ## Client interoperability
 

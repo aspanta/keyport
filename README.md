@@ -137,7 +137,9 @@ keyport scope delete myserver
 An existing Keyport server can be updated from the `main` branch with the
 server updater.
 
-After the updater has been installed:
+For the first upgrade from 1.5.0 or earlier, [bootstrap the current
+updater](docs/installation.md#installing-the-updater) so it installs the
+revised systemd unit. For subsequent upgrades, run
 
 ```bash
 sudo keyport-update
@@ -145,14 +147,14 @@ sudo keyport-update
 
 The updater downloads the current repository snapshot, validates it, applies
 pending database migrations, replaces the deployed `app/` and `bin/` trees,
-restarts Keyport, and verifies local database/schema readiness.
+installs the reference systemd unit, restarts Keyport, and verifies local database/schema readiness.
 
-The updater attempts to restore application files after deployment errors,
+The updater attempts to restore application files and the unit after deployment errors,
 including partial replacement, startup failure, or readiness failure. Recovery
 backups are retained if restoration fails. Database migrations are not automatically rolled back.
 
-Local infrastructure configuration such as `keyport.conf`, systemd, nginx,
-Fail2ban, and TLS configuration is not modified by the updater.
+The updater leaves `keyport.conf`, systemd drop-ins, nginx, Fail2ban and TLS
+configuration alone. Keep local systemd overrides in drop-ins.
 
 See [Server installation and updating](docs/installation.md).
 
@@ -268,6 +270,8 @@ details.
 
 ## Installed version
 
+See the [changelog](CHANGELOG.md) for release notes.
+
 All CLI commands support `-h` / `--help` and `-v` / `--version`, including both
 updaters and the Linux/Windows clients. The server's `/health` and local
 `/ready` responses also include `version` and `commit`.
@@ -279,12 +283,11 @@ installations without metadata report `unknown`.
 
 ## Scope audit
 
-On the server, run `keyport audit <scope>` to display up to 1000 of the scope's
-most recent audit records, newest first (timestamp, then ID). Columns include
-ID, timestamp, source IP, method, key name and result; no secret values are shown.
-An unknown scope is an error. This administrative command uses the local database
-configuration; client credentials do not grant audit access. No new public API
-endpoint is exposed.
+On the server, `keyport audit <scope>` displays the latest 100 records in
+chronological order, with the newest last. [Filter by UTC date or timestamp
+and page through older records](docs/cli.md#audit) with `--since`, `--until`,
+`--limit` and `--offset`. The command uses the local database configuration.
+Client credentials do not grant audit access.
 
 Clients accept `push <keyname>` without a pipe to prompt for a hidden password,
 or `push` to prompt for both the key name and password. Piped input stays binary-safe.

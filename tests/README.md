@@ -10,8 +10,18 @@ python -m pytest -q tests
 The API tests use the real Flask router and a transactional SQLite test double;
 they do not establish MariaDB compatibility or concurrency guarantees. Server
 updater tests run the actual shell script with relocated installation paths and
-fault-injected external commands. They cover all four renames, TERM interruption,
+fault-injected external commands. They cover application and unit renames, daemon reload, TERM interruption,
 restart/readiness failures, failed recovery, and update locking.
+
+The admin CLI tests run the actual argument parser and audit queries against
+SQLite. They check UTC boundaries, ordering, pagination and exact table output.
+Client checks capture raw stdout for use by scripts.
+
+The separate CI recovery job runs `tests/test_systemd.sh` on a disposable
+GitHub-hosted Ubuntu runner. It installs the reference unit, Gunicorn and
+MariaDB, then stops, starts and restarts MariaDB. It checks liveness, fail-closed
+responses and authenticated recovery in the same systemd invocation. The
+script changes system services and is guarded against use on deployed hosts.
 
 The Fail2ban check requires `fail2ban-regex` and is skipped locally when it is
 unavailable. CI installs Fail2ban before running this check.
@@ -21,6 +31,7 @@ On Windows, from Windows PowerShell 5.1:
 ```powershell
 ./tests/test_windows_update.ps1
 ./tests/test_windows_version.ps1
+./tests/test_windows_client.ps1
 ```
 
 These checks load production update functions and inject failures before and

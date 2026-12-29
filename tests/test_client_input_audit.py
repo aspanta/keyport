@@ -98,10 +98,10 @@ def test_audit_scoped_bounded_read_only(admin, monkeypatch, capsys):
     calls = cursor.execute.call_args_list
     assert calls[0].args[1] == ('example',)
     sql, params = calls[1].args
-    assert params == (42,)
+    assert params == (42, 100, 0)
     assert 'WHERE scope_id = %s' in sql
     assert 'ORDER BY created_at DESC, id DESC' in sql
-    assert 'LIMIT 1000' in sql
+    assert 'LIMIT %s OFFSET %s' in sql
     assert 'keyvalue' not in sql
     assert len(calls) == 2
     db.commit.assert_not_called()
@@ -117,7 +117,7 @@ def test_missing_scope_never_queries_audit(admin, monkeypatch):
     cursor.fetchone.return_value = None
     monkeypatch.setitem(command.__globals__, 'get_db', lambda: db)
     with pytest.raises(SystemExit):
-        command(SimpleNamespace(scope='absent'))
+        command(admin['build_parser']().parse_args(['audit', 'absent']))
     assert cursor.execute.call_count == 1
 
 
@@ -126,3 +126,26 @@ def test_invalid_scope_never_connects(admin, monkeypatch):
     monkeypatch.setitem(command.__globals__, 'get_db', lambda: pytest.fail('connected'))
     with pytest.raises(SystemExit):
         command(SimpleNamespace(scope="bad'"))
+
+
+def test_client_output_for_scripts(client, monkeypatch, capsysbinary):
+    import base64
+    import re
+
+    commands = client['command_list'].__globals__
+    monkeypatch.setitem(commands, 'load_config', lambda: {})
+    monkeypatch.setitem(commands, 'http_request', lambda *_: (200, b'{"keys":["one","two"]}'))
+    client['command_list'](SimpleNamespace())
+    assert capsysbinary.readouterr().out == b'one\ntwo\n'
+
+    monkeypatch.setitem(commands, 'http_request', lambda *_: (200, b'{"key":"encrypted"}'))
+    monkeypatch.setitem(commands, 'decrypt_value', lambda *_: b'\x00\xff\nraw')
+    client['command_get'](SimpleNamespace(keyname='one'))
+    assert capsysbinary.readouterr().out == b'\x00\xff\nraw'
+
+    client['command_create'](SimpleNamespace(keyname='one', length=64, push=False))
+    assert re.fullmatch(rb'[a-zA-Z0-9_-]{64}\n', capsysbinary.readouterr().out)
+    client['command_kek_generate'](SimpleNamespace())
+    encoded = capsysbinary.readouterr().out
+    assert encoded.endswith(b'\n')
+    assert len(base64.b64decode(encoded[:-1], validate=True)) == 32
